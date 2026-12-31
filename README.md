@@ -82,3 +82,7 @@ Generates a full marketing plan for a given year and location, incorporating loc
 - `axios` (for web scraping/requests)
 - `cheerio` (for HTML parsing)
 - `pdf-parse` (for PDF text extraction)
+### Movira Control location registry
+
+Use Node 22.13+ or 24+ with built-in SQLite. Install locked dependencies with npm ci and start the service with npm start. Set CALENDAR_REGISTRY_TOKEN on both Calendar and the Admin backend, and set CALENDAR_AGENT_URL on Admin to the Calendar origin (local default http://127.0.0.1:5005). Set HOST=127.0.0.1 for the local pilot. GET /api/locations lists configured venues; PUT /api/venues/:locationId enables one idempotently. Both require the server-side bearer token. CALENDAR_LOCATION_DB can point to a persistent SQLite file; the default is data/locations.sqlite under the service directory. Use one persistent service instance for this registry.
+For tenant holiday proposals, configure the same server-side CALENDAR_REGISTRY_TOKEN and CALENDAR_AGENT_URL on CRM. The tenant Marketing Calendar calls the CRM calendar-write route. CRM forwards the authorized location to GET /api/venues/:locationId/new-year-proposal/:year. Generating previews the fixed-date holiday. Saving in the tenant form creates the internal CRM plan.

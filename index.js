@@ -13,6 +13,7 @@ const PORT = process.env.PORT || 5005;
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use('/api', require('./routes/locationRegistry')());
 
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', service: 'calendarAgent' });
@@ -96,6 +97,32 @@ app.post('/generate-yearly-plan', async (req, res) => {
 
     const { city, state, name, timezone, currency, website, country } = parkDetails;
 
+    const signal = AbortSignal.timeout(req.body.operation === "annual_holidays" ? 9000 : 45000);
+    if (req.body.operation === "annual_holidays") {
+      const { annualHolidays } = require("./utils/annualHolidays");
+      const result = await annualHolidays(Number(year), parkDetails, signal);
+      return res.json({ requestId, organizationId, locationId, ...result });
+    }
+
+    if (req.body.operation === "annual_marketing") {
+      const result = await require("./utils/annualMarketing").annualMarketing(Number(year), parkDetails);
+      return res.json({ requestId, organizationId, locationId, ...result });
+    }
+    const hasSources = schoolDistrictCalendarUrls?.length || calendarPdf ||
+      (Array.isArray(calendarPdfs) ? calendarPdfs.length : calendarPdfs);
+    if (!hasSources && !req.body.operation) {
+      try {
+        const result = await require("./utils/annualMarketing").annualMarketing(Number(year), parkDetails, signal);
+        return res.json({ requestId, organizationId, locationId, agentVersion: agentVersion || "1.1",
+          schemaVersion: schemaVersion || "1.1", ...result });
+      } catch (error) {
+        if (error.statusCode !== 503 || !/^(on|ontario)$/i.test(state) || !/^(ca|canada)$/i.test(country)) throw error;
+        const result = await require("./utils/annualHolidays").annualHolidays(Number(year), parkDetails, AbortSignal.abort());
+        result.plan.description = "Holiday-only fallback. " + result.plan.description;
+        return res.json({ requestId, organizationId, locationId, agentVersion: agentVersion || "1.1",
+          schemaVersion: schemaVersion || "1.1", ...result });
+      }
+    }
     let scrapedContext = "";
     if (schoolDistrictCalendarUrls && Array.isArray(schoolDistrictCalendarUrls)) {
       for (const url of schoolDistrictCalendarUrls) {
@@ -219,34 +246,39 @@ FORMATTING REQUIREMENTS:
 - Output ONLY the valid raw JSON.${scrapedContext}${pdfContext}`;
 
     let planData = null;
+    let generationModel = "Unified LLM Wrapper";
 
     const attemptGeneration = async (apiKey, currentPrompt) => {
-      const rawLLMOutput = await callUnifiedLLM(apiKey, systemPrompt, currentPrompt, []);
+      const rawLLMOutput = await callUnifiedLLM(apiKey, systemPrompt, currentPrompt, [], signal);
       const parsed = parseLLMJson(rawLLMOutput);
       validatePlan(parsed, year, parkDetails);
       return parsed;
     };
 
-    try {
+    let lastError;
+    const keys = [...new Set([process.env.LLM_API_KEY, process.env.LLM_API_KEY2].filter(Boolean))];
+    for (const key of keys) {
+      if (signal.aborted) break;
       try {
-        planData = await attemptGeneration(process.env.LLM_API_KEY, userPrompt);
-      } catch (err) {
-        console.warn(`Primary LLM attempt failed validation: ${err.message}. Retrying with feedback...`);
-        const correctionPrompt = `${userPrompt}\n\nCRITICAL: Your previous response failed validation with the following error: "${err.message}". Fix this in your new response. Ensure you output ONLY a valid JSON object matching the exact structure.`;
-        planData = await attemptGeneration(process.env.LLM_API_KEY, correctionPrompt);
+        planData = await attemptGeneration(key, userPrompt);
+        break;
+      } catch (error) {
+        lastError = error;
       }
-    } catch (primaryErr) {
-      console.warn(`Primary LLM failed after retries: ${primaryErr.message}. Trying LLM_API_KEY2 fallback...`);
-      if (process.env.LLM_API_KEY2) {
-        try {
-          planData = await attemptGeneration(process.env.LLM_API_KEY2, userPrompt);
-        } catch (fallbackErr) {
-          console.warn(`Fallback LLM attempt failed validation: ${fallbackErr.message}. Retrying with feedback...`);
-          const correctionPrompt = `${userPrompt}\n\nCRITICAL: Your previous response failed validation with the following error: "${fallbackErr.message}". Fix this in your new response. Ensure you output ONLY a valid JSON object matching the exact structure.`;
-          planData = await attemptGeneration(process.env.LLM_API_KEY2, correctionPrompt);
-        }
+    }
+    if (!planData) {
+      // A holiday-only result is useful for the plain Ontario request. Source-based
+      // planning must report failure instead of silently dropping source material.
+      if (!schoolDistrictCalendarUrls?.length && (!calendarPdfs || (Array.isArray(calendarPdfs) && !calendarPdfs.length)) && !calendarPdf &&
+          /^(on|ontario)$/i.test(state) && /^(ca|canada)$/i.test(country)) {
+        const { annualHolidays } = require("./utils/annualHolidays");
+        const fallback = await annualHolidays(Number(year), parkDetails, AbortSignal.abort());
+        planData = fallback.plan;
+        planData.description = "Holiday-only fallback. " + planData.description;
+        generationModel = fallback.model;
       } else {
-        throw primaryErr;
+        signal.throwIfAborted();
+        throw lastError || new Error("Annual planner provider is unavailable.");
       }
     }
 
@@ -258,11 +290,14 @@ FORMATTING REQUIREMENTS:
       locationId,
       agentVersion: agentVersion || "1.1",
       schemaVersion: schemaVersion || "1.1",
-      model: "Unified LLM Wrapper",
+      model: generationModel,
       plan: actualPlan
     };
     res.json(finalResponse);
   } catch (error) {
+    if (error.name === "TimeoutError") return res.status(504).json({ error: "Annual planner exceeded its provider deadline." });
+    if (error.statusCode === 503) return res.status(503).json({ error: error.message });
+    if (error.statusCode === 422) return res.status(422).json({ error: error.message });
     console.error("[POST /generate-yearly-plan] Error:", error.message);
     res.status(500).json({ error: error.message });
   }
@@ -286,6 +321,6 @@ app.post('/check-conflicts', (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, process.env.HOST, () => {
   console.log(`calendarAgent microservice listening on port ${PORT}`);
 });
