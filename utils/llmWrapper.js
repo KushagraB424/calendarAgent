@@ -4,28 +4,29 @@
  * and makes the appropriate REST API call, requiring zero extra SDKs.
  */
 
-async function callUnifiedLLM(apiKey, systemPrompt, userPrompt, images = []) {
+async function callUnifiedLLM(apiKey, systemPrompt, userPrompt, images = [], signal) {
   if (!apiKey) {
     throw new Error("No LLM API key provided.");
   }
 
+  signal?.throwIfAborted();
   // Detect provider
   if (apiKey.startsWith("sk-ant-")) {
-    return callAnthropic(apiKey, systemPrompt, userPrompt, images);
+    return callAnthropic(apiKey, systemPrompt, userPrompt, images, signal);
   } else if (apiKey.startsWith("AIza") || apiKey.startsWith("AQ.")) {
-    return callGemini(apiKey, systemPrompt, userPrompt, images);
+    return callGemini(apiKey, systemPrompt, userPrompt, images, signal);
   } else if (apiKey.startsWith("gsk_")) {
-    return callOpenAICompatible(apiKey, systemPrompt, userPrompt, "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", images);
+    return callOpenAICompatible(apiKey, systemPrompt, userPrompt, "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", images, signal);
   } else if (apiKey.startsWith("sk-or-v1-")) {
-    return callOpenRouter(apiKey, systemPrompt, userPrompt, images);
+    return callOpenRouter(apiKey, systemPrompt, userPrompt, images, signal);
   } else if (apiKey.startsWith("sk-") || apiKey.startsWith("sk-proj-")) {
-    return callOpenAICompatible(apiKey, systemPrompt, userPrompt, "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", images);
+    return callOpenAICompatible(apiKey, systemPrompt, userPrompt, "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", images, signal);
   } else {
     throw new Error("Unrecognized API key format. Cannot determine LLM provider.");
   }
 }
 
-async function callOpenRouter(apiKey, systemPrompt, userPrompt, images = []) {
+async function callOpenRouter(apiKey, systemPrompt, userPrompt, images = [], signal) {
   const customModel = process.env.OPENROUTER_MODEL;
   const modelsToTry = [
     ...(customModel ? [customModel] : []),
@@ -36,7 +37,8 @@ async function callOpenRouter(apiKey, systemPrompt, userPrompt, images = []) {
   ];
 
   let lastError = null;
-  for (const model of modelsToTry) {
+  for (const model of new Set(modelsToTry)) {
+    signal?.throwIfAborted();
     try {
       return await callOpenAICompatible(
         apiKey,
@@ -44,7 +46,7 @@ async function callOpenRouter(apiKey, systemPrompt, userPrompt, images = []) {
         userPrompt,
         "https://openrouter.ai/api/v1/chat/completions",
         model,
-        images
+        images, signal
       );
     } catch (err) {
       lastError = err;
@@ -55,7 +57,7 @@ async function callOpenRouter(apiKey, systemPrompt, userPrompt, images = []) {
   throw lastError;
 }
 
-async function callAnthropic(apiKey, systemPrompt, userPrompt, images = []) {
+async function callAnthropic(apiKey, systemPrompt, userPrompt, images = [], signal) {
   const content = [{ type: "text", text: userPrompt }];
   for (const img of images) {
     content.push({
@@ -69,7 +71,7 @@ async function callAnthropic(apiKey, systemPrompt, userPrompt, images = []) {
   }
 
   const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
+    method: "POST", signal,
     headers: {
       "x-api-key": apiKey,
       "anthropic-version": "2023-06-01",
@@ -88,7 +90,7 @@ async function callAnthropic(apiKey, systemPrompt, userPrompt, images = []) {
   return data.content[0].text;
 }
 
-async function callOpenAICompatible(apiKey, systemPrompt, userPrompt, baseUrl, model, images = []) {
+async function callOpenAICompatible(apiKey, systemPrompt, userPrompt, baseUrl, model, images = [], signal) {
   const content = [{ type: "text", text: userPrompt }];
   for (const img of images) {
     content.push({
@@ -100,7 +102,7 @@ async function callOpenAICompatible(apiKey, systemPrompt, userPrompt, baseUrl, m
   }
 
   const response = await fetch(baseUrl, {
-    method: "POST",
+    method: "POST", signal,
     headers: {
       "Authorization": `Bearer ${apiKey}`,
       "content-type": "application/json",
@@ -123,21 +125,22 @@ async function callOpenAICompatible(apiKey, systemPrompt, userPrompt, baseUrl, m
   return data.choices[0].message.content;
 }
 
-async function callGemini(apiKey, systemPrompt, userPrompt, images = []) {
+async function callGemini(apiKey, systemPrompt, userPrompt, images = [], signal) {
   const customModel = process.env.GEMINI_MODEL;
   const modelsToTry = [
     ...(customModel ? [customModel] : []),
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.5-flash",
     "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
     "gemini-2.5-pro",
   ];
   let lastError = null;
 
-  for (const model of modelsToTry) {
+  for (const model of new Set(modelsToTry)) {
+    signal?.throwIfAborted();
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
       const parts = [{ text: userPrompt }];
@@ -151,7 +154,7 @@ async function callGemini(apiKey, systemPrompt, userPrompt, images = []) {
       }
 
       const response = await fetch(url, {
-        method: "POST",
+        method: "POST", signal,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
